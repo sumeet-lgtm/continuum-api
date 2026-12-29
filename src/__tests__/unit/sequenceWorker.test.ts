@@ -58,6 +58,7 @@ vi.mock('bullmq', () => ({
 import { processSequenceTick, isWithinSendWindow } from '../../workers/sequenceWorker.js';
 import { prisma } from '../../lib/prisma.js';
 import { sendViaSes } from '../../lib/ses.js';
+import { sendViaSmtp } from '../../lib/smtp.js';
 
 const mockDue        = vi.mocked(prisma.sequenceEnrollment.findMany);
 const mockUpdate      = vi.mocked(prisma.sequenceEnrollment.update);
@@ -267,5 +268,34 @@ describe('isWithinSendWindow — respects the sequence\'s configured timezone', 
       sendDays: ['wednesday'], sendStartHour: 8, sendEndHour: 17, timezone: 'Not/ARealZone',
     });
     expect(result).toBe(true);
+  });
+});
+
+describe('a sequence tied to a mailbox', () => {
+  const tied = () => { const e = makeEnrollment(); (e.sequence as { mailboxId: string | null }).mailboxId = 'mb-1'; return e; };
+  const box = (sentToday: number, sentTodayResetAt: Date) => ({ id: 'mb-1', type: 'smtp', host: 'smtp.example.com', port: 587, username: 'rep@example.com', passwordEnc: 'x', oauthTokenEnc: null, sentToday, dailyLimit: 30, sentTodayResetAt });
+
+  beforeEach(() => { vi.clearAllMocks(); });
+
+  it.each([
+    ['the mailbox is at its limit', [box(30, new Date())]],
+    ['no mailbox is connected', []],
+  ])('waits instead of using SES when %s', async (_why, boxes) => {
+    mockDue.mockResolvedValue([tied()] as never);
+    vi.mocked(prisma.mailbox.findMany).mockResolvedValue(boxes as never);
+    await processSequenceTick();
+    expect(mockSendSes).not.toHaveBeenCalled();
+    expect(vi.mocked(sendViaSmtp)).not.toHaveBeenCalled();
+    expect(mockUpdate).toHaveBeenCalledTimes(1);
+    expect((mockUpdate.mock.calls[0]![0] as { data: { nextSendAt: Date } }).data.nextSendAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('starts the daily count again on a new day and sends from the mailbox', async () => {
+    mockDue.mockResolvedValue([tied()] as never);
+    vi.mocked(prisma.mailbox.findMany).mockResolvedValue([box(30, new Date('2026-01-01'))] as never);
+    vi.mocked(prisma.mailbox.update).mockResolvedValue({} as never);
+    await processSequenceTick();
+    expect(vi.mocked(sendViaSmtp)).toHaveBeenCalledTimes(1);
+    expect(mockSendSes).not.toHaveBeenCalled();
   });
 });

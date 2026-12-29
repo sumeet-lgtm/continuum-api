@@ -285,8 +285,19 @@ export async function processSequenceTick(): Promise<void> {
         host: { not: null },
         OR: [{ passwordEnc: { not: null } }, { oauthTokenEnc: { not: null } }],
       },
-      select: { id: true, type: true, host: true, port: true, username: true, passwordEnc: true, oauthTokenEnc: true, sentToday: true, dailyLimit: true },
+      select: { id: true, type: true, host: true, port: true, username: true, passwordEnc: true, oauthTokenEnc: true, sentToday: true, dailyLimit: true, sentTodayResetAt: true },
     }));
+
+    // The daily count starts again each day. The warmup worker only does this for mailboxes being warmed up, so
+    // without this any other mailbox would reach its limit once and stay there.
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    for (const m of poolMailboxes) {
+      if (m.sentTodayResetAt < today) {
+        await withTenant(sequence.apiKeyId, (tx) => tx.mailbox.update({ where: { id: m.id }, data: { sentToday: 0, sentTodayResetAt: today } }));
+        m.sentToday = 0;
+      }
+    }
 
     // Only pick mailboxes that haven't hit their daily limit
     const availableMailboxes = poolMailboxes.filter(m => m.sentToday < m.dailyLimit);
@@ -315,6 +326,16 @@ export async function processSequenceTick(): Promise<void> {
       }
     }
     logger.debug({ recipientESP, selectedMailboxId: selectedMailbox?.id, email: enrollment.email, step: nextStepIndex }, 'Sequence mailbox selected');
+
+    // A sequence tied to a mailbox is cold outreach and must never leave through shared SES. With no mailbox free
+    // (none connected, or all at today's limit) it waits and is tried again in an hour.
+    if (sequence.mailboxId && !(selectedMailbox?.host && (selectedMailbox.passwordEnc || selectedMailbox.oauthTokenEnc))) {
+      await withTenant(sequence.apiKeyId, (tx) => tx.sequenceEnrollment.update({
+        where: { id: enrollment.id },
+        data: { nextSendAt: new Date(now.getTime() + 60 * 60 * 1000) },
+      }));
+      continue;
+    }
 
     const fromAddress = sequence.mailboxId && selectedMailbox
       ? selectedMailbox.username  // Send FROM the actual mailbox address for cold outreach
