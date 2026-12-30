@@ -354,7 +354,7 @@ export async function authRoutes(fastify: FastifyInstance): Promise<void> {
       const { code } = (request.body ?? {}) as { code?: unknown };
       const jwt = typeof code === 'string' ? await consumeSsoCode(code) : null;
       if (!jwt) throw Errors.unauthorized('Invalid or expired sign-in code — please sign in again');
-      reply.header('Cache-Control', 'no-store');
+      void reply.header('Cache-Control', 'no-store');
       return { token: jwt };
     },
   );
