@@ -1,5 +1,6 @@
 import { Worker, type Job } from 'bullmq';
 import * as tls from 'node:tls';
+import { ownWords } from '../lib/replyText.js';
 import { simpleParser } from 'mailparser';
 import { QUEUE_IMAP, redisConnection } from '../lib/queue.js';
 import { logger } from '../lib/logger.js';
@@ -228,6 +229,17 @@ async function pollOneMailbox(mailbox: {
       // the next candidate instead of stringifying to "false".
       const bodySnippet = (parsedMail.text || parsedMail.html || '').toString().slice(0, 500);
 
+      // Mail stays unread and IMAP's SINCE goes by date, so every poll sees the same message again. Record it once.
+      const seen = await withTenant(mailbox.apiKeyId, (tx) =>
+        tx.replyEvent.findFirst({
+          where: messageId
+            ? { mailboxId: mailbox.id, messageId }
+            : { mailboxId: mailbox.id, fromEmail: fromEmail.toLowerCase(), subject: subject || null, bodySnippet: bodySnippet || null },
+          select: { id: true },
+        }),
+      );
+      if (seen) continue;
+
       let enrollmentId: string | null = null;
       if (inReplyTo || fromEmail) {
         // Scoped to THIS mailbox — without mailboxId, a reply to one
@@ -255,8 +267,9 @@ async function pollOneMailbox(mailbox: {
           enrollmentId = enrollment.id;
 
           // AI classify the reply to determine intent
-          const classification = bodySnippet
-            ? await classifyReplyBody(bodySnippet)
+          const words = ownWords((parsedMail.text || parsedMail.html || '').toString());
+          const classification = words
+            ? await classifyReplyBody(words)
             : { category: 'unknown', confidence: 0, suggested_action: 'reply' };
 
           logger.info(
@@ -522,11 +535,13 @@ export function startImapWorker(): Worker {
 }
 
 export async function scheduleImapTicks(queue: import('bullmq').Queue): Promise<void> {
+  // A repeat is stored under its interval, so the old 15-minute one has to be removed by name.
+  await queue.removeRepeatable('tick', { every: 15 * 60 * 1000 }, 'imap-tick-repeat');
   await queue.add(
     'tick',
     { tick: true },
     {
-      repeat: { every: 15 * 60 * 1000 }, // every 15 minutes
+      repeat: { every: 5 * 60 * 1000 }, // every 5 minutes: someone who replied is waiting
       jobId: 'imap-tick-repeat',
     },
   );
